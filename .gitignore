@@ -1,0 +1,8 @@
+# Local mock testing harness & scratch files
+test/
+93165ccf-5951-4727-ac4c-4b88fa997d95.png
+v1.png
+*.tmp
+*.log
+.DS_Store
+Thumbs.db
