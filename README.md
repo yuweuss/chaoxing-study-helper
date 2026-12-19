@@ -1,6 +1,6 @@
 # 📚 超星学习通学习助手 · Mahiru Edition
 
-[![Version](https://img.shields.io/badge/version-1.9.1-e58b3c.svg)](./chaoxing-study-helper.user.js)
+[![Version](https://img.shields.io/badge/version-1.9.2-e58b3c.svg)](./chaoxing-study-helper.user.js)
 [![License: MIT](https://img.shields.io/badge/License-MIT-10b981.svg)](./LICENSE)
 [![GitHub](https://img.shields.io/badge/GitHub-yuweuss%2Fchaoxing--study--helper-181717.svg?logo=github)](https://github.com/yuweuss/chaoxing-study-helper)
 [![Greasy Fork](https://img.shields.io/badge/Greasy%20Fork-609874-b85664.svg)](https://greasyfork.org/zh-CN/scripts/609874)
@@ -23,9 +23,9 @@
 
 ## ✨ 核心功能
 
-1. **🌙 后台标签页 / 最小化无缝跳课续播 & 播完未绿自动重头补刷（`v1.9.1` 稳定性加固）**
+1. **🌙 后台标签页 / 最小化无缝跳课续播 & 播完未绿自动重头补刷（`v1.9.2` 稳定性加固）**
    - **后台保活防休眠 + 最小化增强**：内置 **Web Worker + `setInterval` 双保险防限流心跳** + **微音频流保活** + 三层 `iframe` 自动授予 `autoplay` 权限策略；新增可选 **`🔈 最小化增强（1% 音量防暂停）`**（先静音秒开播绕过跨章拦截，260ms 后平滑切至 `1%` 极低有声，让 Chrome/Edge 将标签页识别为活跃有声媒体，彻底避免窗口最小化缩入任务栏后被暂停或冻结）。
-   - **`document-start` 抢先接管 & 黑屏卡顿自愈**：在页面最早阶段抢先挂载 `videojs` 属性钩子与可见性伪装（含 `webkitHidden`），移除会破坏 MSE/HLS `blob:` 视频流的 `media.load()`，并内置 **35 秒初始化黑屏 / 45 秒缓冲卡死自动重载自愈守护**。
+   - **无损原型级接管 & 假死软恢复 + 黑屏自愈**：兼容学习通新版 `video.min.js` 的 `Object.defineProperty` / `Object.freeze` 只读锁定保护，采用非侵入式 `Player.prototype` 原型挂载与 `document-start` 可见性伪装（含 `webkitHidden`），严格等待真实媒体源挂载后再去抖起播（避免与清晰度插件切源冲突），并内置 **12 秒无进度软恢复（无损重唤醒） + 35 秒初始化黑屏 / 45 秒缓冲卡死自动重载自愈守护**。
    - **时长不足重头补刷**：视频播完后等待 4 秒，若累计观看时长不足仍未变绿，自动拉回 `0:00` 重头继续补刷，中途一旦变绿立即跳转下一节。
 2. **🔓 闯关模式自动刷新解锁 & 智能下一节**
    - 解决真实学习通切换小节时不刷新右侧 `#coursetree` 目录导致「闯关模式下一节已解锁但 DOM 仍带锁无法自动进入」的问题：每完成一节自动后台同步最新目录树与解锁状态，必要时无缝回退调用原生翻章接口。
@@ -83,6 +83,13 @@
 ---
 
 ## 📝 版本更新日志
+
+### `v1.9.2` (2026-12-20)
+- **彻底修复学习通新版播放器反篡改锁定导致刚进入视频即黑框卡死的问题**：
+  - **移除 `window.videojs` 属性劫持，改为 `Player.prototype` 原型级无损接管**：学习通线上 `/ananas/video-js-7.2.2/video.min.js` 新增了 `Object.defineProperty(window, 'videojs', { configurable: false, writable: false })`、`Object.freeze(window.videojs)`、`Player` 组件只读锁定及 `videojs.hooks` 内部硬编码 `return;` 屏蔽；旧版在 `document-start` 挂载的 `get/set` 访问器会被 `defineProperty` 转换成 `value: undefined` 的只读数据属性，导致播放器无法实例化、视频区停在纯黑空框；现改为直接包装未冻结的 `Player.prototype.studyControl`（原地改写 `enableSwitchWindow = 1`）与 `Player.prototype.ready`，100% 兼容学习通全套只读冻结保护；
+  - **消除未挂源抢播与清晰度插件切源冲突**：`isPlayerReady` 与父页 `fallbackDriveFrame`（放宽至 6 秒兜底）均改为严格校验媒体源（`currentSrc` / `src`）已真实挂载，移除 `loadstart` 抢播并加入 `180ms` 去抖，避免在 `videoJsResolutionSwitcher` 切换清晰度时抢调 `play()` 触发 `AbortError` 或陷入假播放；
+  - **修复合成点击误判为「用户手动暂停」**：用户暂停意图检测新增 `e.isTrusted` 校验，并移除 `clickPlayBtn` 多余的合成 `mousedown/mouseup` 派发，防止脚本自动点击把 `manualPause` 锁死；
+  - **防切屏 `blur` 精准化 & 12 秒无进度无损软恢复**：`blur` 仅拦截窗口/文档级失焦（不影响弹幕输入框与按钮焦点），不再拦截 `pagehide` 以保障切章卸载时的进度上报；播放态无进度满 12 秒先执行一次「暂停 → 重播」软唤醒，满 45 秒再重载视频 `iframe`；弹题与重播状态切换改走 `scheduleTick()` 即时刷新，并补充 `.chapterVideoFaceQrMaskDiv` 扫码人脸弹窗识别。
 
 ### `v1.9.1` (2026-12-19)
 - **紧急修复 `v1.9.0` 挂课中途偶发播放器黑屏卡死不继续的问题**：

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         超星学习通学习助手（自动下一节 / 弹题提醒 / 进度面板 / 防切屏暂停）
 // @namespace    cx-study-helper
-// @version      1.9.1
+// @version      1.9.2
 // @description  任务点完成后自动进入下一节（支持后台标签页无缝跳课续播、闯关模式自动刷新解锁、先刷视频跳过测验）；视频自动开播、播完未绿重头补刷；阻止切屏/失焦自动暂停；挂机验证码/冻结弹窗/弹题多维循环提醒；真昼主题可拖拽贴边悬浮球与进度明细面板。
 // @author       Mr.Rong
 // @match        *://*.chaoxing.com/*
@@ -205,13 +205,17 @@
       if ((e.type === 'mouseout' || e.type === 'mouseleave') && (e.relatedTarget != null || e.toElement != null)) {
         return; // 页面内部元素移动不拦截，仅拦截鼠标移出窗口
       }
+      // v1.9.2：blur 在捕获阶段也会经过 window，旧版把输入框/按钮等元素自身的 blur 也一并吞掉，这里只拦截窗口级失焦
+      if (e.type === 'blur' && e.target && e.target !== window && e.target !== uw && e.target !== document && e.target !== (uw && uw.document)) {
+        return;
+      }
       e.stopImmediatePropagation();
       e.stopPropagation();
     };
     [window, uw].forEach((w) => {
       if (!w || w.__cxhAntiPause) return;
       try { w.__cxhAntiPause = true; } catch (e) { /* ignore */ }
-      ['blur', 'visibilitychange', 'webkitvisibilitychange', 'mozvisibilitychange', 'pagehide', 'freeze', 'mouseout', 'mouseleave'].forEach((evName) => {
+      ['blur', 'visibilitychange', 'webkitvisibilitychange', 'mozvisibilitychange', 'freeze', 'mouseout', 'mouseleave'].forEach((evName) => {
         try { w.addEventListener(evName, blockEvent, true); } catch (e) { /* ignore */ }
         try { w.document.addEventListener(evName, blockEvent, true); } catch (e) { /* ignore */ }
       });
@@ -246,74 +250,99 @@
   let currentVjsPlayer = null;
   let vjsInitialized = false;
 
-  function wrapVideoJsFn(fn) {
-    if (typeof fn !== 'function' || fn.__cxhProxy) return fn;
-    return new Proxy(fn, {
-      apply(target, thisArg, args) {
-        const hasConfig = args.length >= 2 && args[1] && typeof args[1] === 'object';
-        // 注意：v1.9.0 在此处拦截了初始化前的无参调用并返回 null，会导致部分课程播放器内部取实例失败而黑屏卡死，已移除，原样放行
-        try {
-          if (hasConfig) {
-            if (isPreventPauseOn() && args[1].plugins && args[1].plugins.studyControl) {
-              args[1].plugins.studyControl.enableSwitchWindow = 1;
-            }
-            if (GM_getValue('autoReplay', true)) {
-              args[1].preload = 'auto';
-            }
-            if (shouldStartMuted()) {
-              args[1].muted = true;
-            }
-          }
-        } catch (e) { /* ignore */ }
-        const player = Reflect.apply(target, thisArg, args);
-        if (player && typeof player === 'object' && (hasConfig || player.el_)) {
-          currentVjsPlayer = player;
-          vjsInitialized = true;
-          try {
-            if (isPreventPauseOn()) {
-              try { uw.dispatchEvent(new Event('focus')); } catch (e) { /* ignore */ }
-            }
-            if (shouldStartMuted()) {
-              if (typeof player.muted === 'function') player.muted(true);
-              if (typeof player.volume === 'function') player.volume(0);
-            }
-            const fireReady = () => window.dispatchEvent(new CustomEvent('__cxh_vjs_ready__'));
-            if (typeof player.ready === 'function') player.ready(fireReady);
-            if (typeof player.on === 'function') {
-              player.on('loadstart', fireReady);
-              player.on('loadedmetadata', fireReady);
-              player.on('loadeddata', fireReady);
-              player.on('canplay', fireReady);
-            }
-          } catch (e) { /* ignore */ }
-        }
-        return player;
-      },
-      get(target, prop, receiver) {
-        if (prop === '__cxhProxy') return true;
-        return Reflect.get(target, prop, receiver);
-      },
-    });
+  // ======================= v1.9.2 黑屏卡死根因修复 =======================
+  // 学习通自带的 /ananas/video-js-7.2.2/video.min.js 在初始化末尾新增了多重反篡改保护：
+  //   1) window.videojs = factory();
+  //   2) Object.defineProperty(window, 'videojs', { configurable: false, writable: false });
+  //   3) Object.freeze(window.videojs);
+  //   4) Component.components_.Player 只读锁死，且 hooks('beforesetup'/'setup') 内部硬编码了 return; 使其静默失效。
+  // v1.9.1 在 document-start 用 get/set 访问器劫持 window.videojs，会导致上面第 2 步 defineProperty 将访问器属性
+  // 直接转成「value 为 undefined 的只读数据属性」，后续 videojs.registerPlugin 与播放器创建全部报错崩溃，视频区永久黑屏。
+  // v1.9.2 绝不触碰 window.videojs 本体，改为在脚本加载后包装未冻结的 Player.prototype.studyControl 与 Player.prototype.ready。
+  const pageFn = (fn) => {
+    try { return typeof exportFunction === 'function' ? exportFunction(fn, uw) : fn; } catch (e) { return fn; }
+  };
+
+  function onPlayerSetup(player) {
+    if (!player || typeof player !== 'object' || player.__cxhSetup) return;
+    try { player.__cxhSetup = true; } catch (e) { /* ignore */ }
+    currentVjsPlayer = player;
+    vjsInitialized = true;
+    try {
+      if (isPreventPauseOn()) {
+        try { uw.dispatchEvent(new Event('focus')); } catch (e) { /* ignore */ }
+      }
+      if (shouldStartMuted()) {
+        if (typeof player.muted === 'function') player.muted(true);
+      }
+      const fireReady = () => window.dispatchEvent(new CustomEvent('__cxh_vjs_ready__'));
+      // 不在 loadstart 抢播（此时清晰度切换插件还在切换 src），等 loadeddata / canplay 真正可播时再触发
+      if (typeof player.on === 'function') {
+        player.on('loadedmetadata', pageFn(fireReady));
+        player.on('loadeddata', pageFn(fireReady));
+        player.on('canplay', pageFn(fireReady));
+      }
+      setTimeout(fireReady, 220);
+    } catch (e) { /* ignore */ }
   }
 
-  // 接管学习通播放器 studyControl.enableSwitchWindow 配置（支持 document-start 属性劫持，即使后台切课也能在 video.min.js 加载瞬间完成挂载）
   function hookPlayerSwitchWindow() {
     try {
-      if (typeof uw.videojs === 'function') {
-        if (!uw.videojs.__cxhProxy) uw.videojs = wrapVideoJsFn(uw.videojs);
-        return;
-      }
-      if (!uw.__cxhVjsTrapInstalled) {
-        uw.__cxhVjsTrapInstalled = true;
-        let internalVjs = uw.videojs;
-        Object.defineProperty(uw, 'videojs', {
-          configurable: true,
-          enumerable: true,
-          get() { return internalVjs; },
-          set(val) { internalVjs = typeof val === 'function' ? wrapVideoJsFn(val) : val; },
+      const vjs = uw.videojs;
+      if (typeof vjs !== 'function' || typeof vjs.getComponent !== 'function') return false;
+      const Player = vjs.getComponent('Player');
+      const proto = Player && Player.prototype;
+      if (!proto) return false;
+
+      if (typeof proto.ready === 'function' && !proto.ready.__cxhWrapped) {
+        const origReady = proto.ready;
+        const wrappedReady = pageFn(function () {
+          onPlayerSetup(this);
+          return origReady.apply(this, arguments);
         });
+        try { wrappedReady.__cxhWrapped = true; } catch (e) { /* ignore */ }
+        proto.ready = wrappedReady;
       }
-    } catch (e) { /* ignore */ }
+
+      // videojs-ext.min.js 注册 studyControl 后会挂载到 Player.prototype.studyControl，拦截并强制开启允许切屏
+      if (typeof proto.studyControl === 'function' && !proto.studyControl.__cxhWrapped) {
+        const origSC = proto.studyControl;
+        const wrappedSC = pageFn(function (opts) {
+          try {
+            if (isPreventPauseOn()) {
+              if (opts && typeof opts === 'object') {
+                opts.enableSwitchWindow = 1;
+              } else {
+                const patched = new uw.Object();
+                patched.enableSwitchWindow = 1;
+                onPlayerSetup(this);
+                return origSC.call(this, patched);
+              }
+            }
+          } catch (e) { /* ignore */ }
+          onPlayerSetup(this);
+          return origSC.apply(this, arguments);
+        });
+        try { wrappedSC.__cxhWrapped = true; } catch (e) { /* ignore */ }
+        proto.studyControl = wrappedSC;
+      }
+
+      // 兜底：若钩子挂上之前播放器实例已存在，只读登记（绝不无参调用 videojs(el) 创建空实例）
+      if (!currentVjsPlayer) {
+        const map = (typeof vjs.getPlayers === 'function' ? vjs.getPlayers() : null) || vjs.players;
+        if (map) Object.keys(map).map((k) => map[k]).filter(Boolean).forEach(onPlayerSetup);
+      }
+      return !!(proto.ready && proto.ready.__cxhWrapped && proto.studyControl && proto.studyControl.__cxhWrapped);
+    } catch (e) { return false; }
+  }
+
+  // video.min.js 与 videojs-ext.min.js 在 <head> 依次同步加载，播放器等 /ananas/status AJAX 返回后才实例化，短轮询确保抢先挂好两个原型钩子
+  function waitAndHookVideoJs() {
+    if (hookPlayerSwitchWindow()) return;
+    const t0 = Date.now();
+    const id = setInterval(() => {
+      if (hookPlayerSwitchWindow() || Date.now() - t0 > 60000) clearInterval(id);
+    }, 25);
   }
 
   // ---------------- 路由：document-start 抢先安装防切屏与播放器钩子，DOM 就绪后挂载业务逻辑 ----------------
@@ -324,8 +353,8 @@
 
   if (/\/ananas\/modules\/(video|audio)\//.test(path)) {
     installAntiPause();
-    hookPlayerSwitchWindow();
-    onReady(watchVideoQuiz);   // 视频/音频播放器 iframe：防切屏暂停 + 弹题/验证码检测 + 后台自动开播
+    waitAndHookVideoJs();
+    onReady(() => { hookPlayerSwitchWindow(); watchVideoQuiz(); });   // 视频/音频播放器 iframe：防切屏暂停 + 弹题/验证码检测 + 后台自动开播
   } else if (/\/knowledge\/cards/.test(path)) {
     installAntiPause();
     onReady(reportJobs);       // 章节内容 iframe（#iframe）：上报任务点与验证码状态
@@ -355,6 +384,7 @@
     let lastBoostTry = 0;
     let lastProgressPos = -1;
     let lastProgressAt = Date.now();
+    let softKicked = false;
     const reloadStorageKey = '__cxh_vreload__:' + (location.search || location.pathname);
 
     const bootAt = Date.now();
@@ -430,18 +460,20 @@
     };
 
     // 判断播放器是否已完成异步初始化（防止在 /ananas/status 返回前对空 <video> 误调 play）
+    // v1.9.2：旧版只要 DOM 里有 .video-js 就认为就绪，会对尚未挂源的空 <video> 提前调 play()，
+    // 易与清晰度插件切换 src 冲突触发 AbortError 或陷入假播放。现在必须确认媒体源已挂载。
+    const hasSrc = (m) => !!(m && (m.currentSrc || m.getAttribute('src') || m.srcObject));
     const isPlayerReady = (media, p) => {
-      if (vjsInitialized || p) return true;
-      if (document.querySelector('.video-js, #video_html5_api, .vjs-big-play-button')) return true;
-      return !!(media && (media.currentSrc || media.getAttribute('src')));
+      if (p && typeof p.currentSrc === 'function') {
+        try { if (p.currentSrc() || (typeof p.src === 'function' && p.src())) return true; } catch (e) { /* ignore */ }
+      }
+      return hasSrc(media);
     };
 
     function clickPlayBtn(btn) {
       if (!btn) return;
       try {
-        btn.click();
-        btn.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }));
-        btn.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true }));
+        btn.click(); // v1.9.2：不再派发合成 mousedown，避免被误判为「用户手动暂停」
       } catch (e) { /* ignore */ }
     }
 
@@ -450,7 +482,7 @@
       const p = getVjsPlayer();
       if (!isPlayerReady(media, p)) return;
       const bigBtn = document.querySelector('.vjs-big-play-button');
-      if (!media && !p && !bigBtn) return;
+      if (!media && !p) return;
       lastPlayTry = Date.now();
       // 注意：v1.9.0 在此对 readyState=0 的视频调用 media.load()。学习通视频走 MSE/HLS（blob: 地址），
       // load() 会把播放器的 MediaSource 直接拆掉，造成视频区域永久黑屏卡住——这是本次卡死的主因，已删除。
@@ -470,7 +502,7 @@
         } catch (e) { /* ignore */ }
         try { if (pl && typeof pl.play === 'function') pl.play(); } catch (e) { /* ignore */ }
         try {
-          if (m && m.paused) {
+          if (m && m.paused && hasSrc(m)) {
             const pr = m.play();
             if (pr && typeof pr.catch === 'function') pr.catch(() => { if (m.paused && btn) clickPlayBtn(btn); });
           }
@@ -486,8 +518,11 @@
         // 起播前统一按静音启动（包括最小化增强模式），100% 绕过跨章/重播无手势拦截，随后由 tryBoostUnmute 平滑切至 1% 音量
         applyMutePref(media, p, true);
         if (fromStart) {
-          try { if (p && typeof p.currentTime === 'function') p.currentTime(0); } catch (e) { /* ignore */ }
-          try { if (media) media.currentTime = 0; } catch (e) { /* ignore */ }
+          if (p && typeof p.currentTime === 'function') {
+            try { p.currentTime(0); } catch (e) { /* ignore */ }
+          } else if (media) {
+            try { media.currentTime = 0; } catch (e) { /* ignore */ }
+          }
         }
         // 1) 优先尝试原音量启动（Video.js 5 的 p.play() 返回 player 对象而非 Promise，因此同步捕获原生 media.play() Promise）
         let handledCatch = false;
@@ -541,16 +576,21 @@
       }, 700);
     }
 
-    // Video.js 异步初始化完成时立刻尝试自动开播
+    // Video.js 异步初始化/挂源完成时自动开播（180ms 去抖，让清晰度与续播进度插件先执行完）
+    let readyPlayTimer = 0;
     window.addEventListener('__cxh_vjs_ready__', () => {
-      if (autoReplay && jobDone !== true && (shouldPlay || jobDone === null) && !manualPause && !isPausedByOverlay()) {
-        const m = getMedia();
-        if (!m || m.paused) safePlay(m, false);
-      }
+      clearTimeout(readyPlayTimer);
+      readyPlayTimer = setTimeout(() => {
+        if (autoReplay && jobDone !== true && (shouldPlay || jobDone === null) && !manualPause && !isPausedByOverlay()) {
+          const m = getMedia();
+          if ((!m || m.paused) && Date.now() - lastPlayTry >= 350) safePlay(m, false);
+        }
+      }, 180);
     });
 
     // 仅在视频「正在播放中」且非点击弹题区域时记录用户操作，用以准确识别「用户主动点暂停」
     const markUserPauseIntent = (e) => {
+      if (!e.isTrusted) return; // 脚本自身派发的点击不算用户操作
       if (e.target && e.target.closest && e.target.closest('.ans-videoquiz, [class*="captcha" i], [id*="captcha" i]')) return;
       const m = getMedia();
       if (m && !m.paused) lastUserInteract = Date.now();
@@ -664,17 +704,21 @@
         }
         return;
       }
-      if (!media) {
-        if (Date.now() - lastPlayTry >= 1800) safePlay(null, false);
-        return;
-      }
+      if (!media) return;
       const curPos = Number(media.currentTime) || 0;
       if (media.paused || media.ended || manualPause || Math.abs(curPos - lastProgressPos) >= 0.05) {
         if (Math.abs(curPos - lastProgressPos) >= 0.05 && curPos > 0.5) {
           try { sessionStorage.removeItem(reloadStorageKey); } catch (e) { /* ignore */ }
         }
+        if (Math.abs(curPos - lastProgressPos) >= 0.05) softKicked = false;
         lastProgressPos = curPos;
         lastProgressAt = Date.now();
+      } else if (Date.now() - lastProgressAt >= 12000 && !softKicked && !isPausedByOverlay()) {
+        // v1.9.2：播放态但 12 秒无进度（假播放 / 缓冲挂起），先软恢复一次：暂停后重新起播，不直接重载页面
+        softKicked = true;
+        try { if (p && typeof p.pause === 'function') p.pause(); else media.pause(); } catch (e) { /* ignore */ }
+        manualPause = false;
+        setTimeout(() => { if (!isPausedByOverlay()) safePlay(getMedia(), false); }, 600);
       } else if (Date.now() - lastProgressAt >= 45000 && !isPausedByOverlay()) {
         // 处于播放态但进度条卡死超过 45 秒（CDN 断流或解码挂起），自动重载播放器自愈
         lastProgressAt = Date.now();
@@ -754,7 +798,7 @@
         const map = fwin.videojs && ((typeof fwin.videojs.getPlayers === 'function' && fwin.videojs.getPlayers()) || fwin.videojs.players);
         const pl = (map && Object.values(map).filter(Boolean)[0]) || (fdoc.querySelector('.video-js') && fdoc.querySelector('.video-js').player) || null;
         if (!pl && !btn && !(media && (media.currentSrc || media.getAttribute('src')))) return;
-        if (!media) { if (btn) btn.click(); return; }
+        if (!media || !(media.currentSrc || media.getAttribute('src'))) return; // v1.9.2：未挂源绝不触碰
 
         const atEnd = media.ended || (media.duration > 0 && media.currentTime >= media.duration - 0.8 && media.paused);
         if (atEnd) {
@@ -834,7 +878,7 @@
           if (shouldPlay) assignedPlay = true;
           send(frame.contentWindow, 'job-state', { done, shouldPlay, autoReplay, muteVideo, boost, blocked: isBlockedNow });
           const childAlive = frame.__cxhAliveAt && (Date.now() - frame.__cxhAliveAt < 4500);
-          if (!childAlive && Date.now() - loadedAt > 2200) {
+          if (!childAlive && Date.now() - loadedAt > 6000) {
             fallbackDriveFrame(frame, shouldPlay, autoReplay, muteVideo, isBlockedNow);
           }
         }
@@ -1128,7 +1172,7 @@
           startFlash('【有弹题！】');
           if (!cfg.collapsed && !cfg.hidden) { quizFolded = true; syncVisibility(); }
         }
-        render(ctx.items, jobsInfo, ctx.tabs, ctx.tIdx);
+        scheduleTick();
       } else if (d[TAG] === 'quiz-ping') {
         quizAt = Date.now();
       } else if (d[TAG] === 'quiz-done') {
@@ -1137,10 +1181,10 @@
           stopFlash();
           if (quizFolded) { quizFolded = false; syncVisibility(); }
         }
-        render(ctx.items, jobsInfo, ctx.tabs, ctx.tIdx);
+        scheduleTick();
       } else if (d[TAG] === 'replaying') {
         replayCount = d.count || (replayCount + 1);
-        render(ctx.items, jobsInfo, ctx.tabs, ctx.tIdx);
+        scheduleTick();
       } else if (d[TAG] === 'video-heal') {
         status = `🔄 ${d.reason || '播放器卡顿'}，正在自动刷新恢复…`;
         render(ctx.items, jobsInfo, ctx.tabs, ctx.tIdx);
@@ -1226,7 +1270,7 @@
       const cap = findCaptcha(document, window);
       if (cap) return cap;
       const vis = (sel) => [...document.querySelectorAll(sel)].some(isVisible);
-      if (document.getElementById('chapterFaceState') || vis('[class*="faceRecognition"], [class*="faceCollect"]')) return '需要人脸识别';
+      if (document.getElementById('chapterFaceState') || vis('[class*="faceRecognition"], [class*="faceCollect"], .chapterVideoFaceQrMaskDiv')) return '需要人脸识别';
       if (vis('.jobCountDiv')) return '今日任务点/观看时长已达上限';
       return '';
     }
