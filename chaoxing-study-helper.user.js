@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         超星学习通学习助手（自动下一节 / 弹题提醒 / 进度面板 / 防切屏暂停）
 // @namespace    cx-study-helper
-// @version      1.9.0
+// @version      1.9.1
 // @description  任务点完成后自动进入下一节（支持后台标签页无缝跳课续播、闯关模式自动刷新解锁、先刷视频跳过测验）；视频自动开播、播完未绿重头补刷；阻止切屏/失焦自动暂停；挂机验证码/冻结弹窗/弹题多维循环提醒；真昼主题可拖拽贴边悬浮球与进度明细面板。
 // @author       Mr.Rong
 // @match        *://*.chaoxing.com/*
@@ -26,6 +26,10 @@
   const uw = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
   const isPreventPauseOn = () => GM_getValue('preventPause', true);
   const isMuteVideoOn = () => GM_getValue('muteVideo', true);
+  // 最小化增强：视频以 1% 音量真实出声，让浏览器把页面当作“正在播放音频”，最小化/后台时不暂停视频、不限流
+  const isBoostOn = () => GM_getValue('minimizeBoost', false);
+  // 无论默认静音还是最小化增强，初始化与跨章起播阶段均先以静音启动以 100% 绕过无手势拦截，开播后再由 tryBoostUnmute 平滑切至 1% 有声
+  const shouldStartMuted = () => isMuteVideoOn() || isBoostOn();
 
   // ---------------- 通用工具 ----------------
   const txt = (el) => (el ? el.textContent.replace(/\s+/g, ' ').trim() : '');
@@ -46,17 +50,30 @@
   }
 
   // Web Worker 防后台限流心跳定时器：避免静音后台标签页 setInterval 被浏览器压制到 60s/次导致无法自动跳课
+  // 双保险：Worker 心跳 + 普通 setInterval 同时运行并去重。
+  // v1.9.0 只用 Worker，若页面 CSP 禁止 blob Worker，构造不会抛错但永远不触发，导致播放器循环完全停止（卡住的主因之一）
   function startLoop(fn, ms) {
+    let last = 0;
+    const run = () => {
+      const now = Date.now();
+      if (now - last < ms * 0.8) return;
+      last = now;
+      try { fn(); } catch (e) { /* ignore */ }
+    };
+    const id = setInterval(run, ms);
+    let worker = null;
+    let url = '';
     try {
       const blob = new Blob([`setInterval(function(){postMessage(1);},${ms});`], { type: 'text/javascript' });
-      const url = URL.createObjectURL(blob);
-      const worker = new Worker(url);
-      worker.onmessage = () => { try { fn(); } catch (e) { /* ignore */ } };
-      return () => { try { worker.terminate(); URL.revokeObjectURL(url); } catch (e) { /* ignore */ } };
-    } catch (e) {
-      const id = setInterval(fn, ms);
-      return () => clearInterval(id);
-    }
+      url = URL.createObjectURL(blob);
+      worker = new Worker(url);
+      worker.onmessage = run;
+      worker.onerror = () => { try { worker.terminate(); } catch (e) { /* ignore */ } };
+    } catch (e) { worker = null; }
+    return () => {
+      clearInterval(id);
+      try { if (worker) worker.terminate(); if (url) URL.revokeObjectURL(url); } catch (e) { /* ignore */ }
+    };
   }
 
   function grantAutoplay(frame) {
@@ -234,13 +251,7 @@
     return new Proxy(fn, {
       apply(target, thisArg, args) {
         const hasConfig = args.length >= 2 && args[1] && typeof args[1] === 'object';
-        // 拦截学习通 playFirstVideo / pauseAllVideo 在 /ananas/status 返回前提前无 config 调用 videojs(el) 导致创建空实例破坏播放器
-        if (!hasConfig && !vjsInitialized) {
-          try {
-            const map = (typeof target.getPlayers === 'function' ? target.getPlayers() : null) || target.players;
-            if (!map || !Object.values(map).some(Boolean)) return null;
-          } catch (e) { return null; }
-        }
+        // 注意：v1.9.0 在此处拦截了初始化前的无参调用并返回 null，会导致部分课程播放器内部取实例失败而黑屏卡死，已移除，原样放行
         try {
           if (hasConfig) {
             if (isPreventPauseOn() && args[1].plugins && args[1].plugins.studyControl) {
@@ -249,7 +260,7 @@
             if (GM_getValue('autoReplay', true)) {
               args[1].preload = 'auto';
             }
-            if (isMuteVideoOn()) {
+            if (shouldStartMuted()) {
               args[1].muted = true;
             }
           }
@@ -262,7 +273,7 @@
             if (isPreventPauseOn()) {
               try { uw.dispatchEvent(new Event('focus')); } catch (e) { /* ignore */ }
             }
-            if (isMuteVideoOn()) {
+            if (shouldStartMuted()) {
               if (typeof player.muted === 'function') player.muted(true);
               if (typeof player.volume === 'function') player.volume(0);
             }
@@ -338,12 +349,23 @@
     let muteVideo = isMuteVideoOn();
     let endedSince = 0;      // 播放到结尾但任务点仍未变绿的起始时间
     let lastPlayTry = 0;     // 节流自动点击播放，避免缓冲中重复触发
-    let lastLoadKick = 0;    // 后台标签页 <video> readyState=0 唤醒节流
     let replayCount = 0;
+    let boost = isBoostOn();
+    let boostCooldown = 0;   // 有声播放被浏览器拒绝后，暂停尝试有声的截止时间
+    let lastBoostTry = 0;
+    let lastProgressPos = -1;
+    let lastProgressAt = Date.now();
+    const reloadStorageKey = '__cxh_vreload__:' + (location.search || location.pathname);
 
     const bootAt = Date.now();
-    const applyMutePref = (media, p) => {
-      if (!muteVideo) return;
+    const applyMutePref = (media, p, forStart) => {
+      if (!forStart && boost && Date.now() > boostCooldown) {
+        // 最小化增强：播放中保持 1% 音量，取消静音由 tryBoostUnmute 在确认开播后完成
+        try { if (p && typeof p.volume === 'function') p.volume(0.01); } catch (e) { /* ignore */ }
+        try { if (media) media.volume = 0.01; } catch (e) { /* ignore */ }
+        return;
+      }
+      if (!muteVideo && !boost) return;
       try { if (p && typeof p.muted === 'function') p.muted(true); } catch (e) { /* ignore */ }
       try { if (p && typeof p.volume === 'function') p.volume(0); } catch (e) { /* ignore */ }
       try {
@@ -367,9 +389,14 @@
       if (wasBlocked && !parentBlocked) {
         manualPause = false; // 顶层验证码填写完毕后立即允许自动续播
       }
+      if (typeof d.boost === 'boolean' && d.boost !== boost) {
+        boost = d.boost;
+        boostCooldown = 0;
+        applyMutePref(getMedia(), getVjsPlayer());
+      }
       if (typeof d.muteVideo === 'boolean') {
         muteVideo = d.muteVideo;
-        if (muteVideo) applyMutePref(getMedia(), getVjsPlayer());
+        if (muteVideo && !boost) applyMutePref(getMedia(), getVjsPlayer());
       }
     });
     // 主动向父级 /knowledge/cards 请求一次当前任务点状态，避免首次轮询等待
@@ -425,15 +452,8 @@
       const bigBtn = document.querySelector('.vjs-big-play-button');
       if (!media && !p && !bigBtn) return;
       lastPlayTry = Date.now();
-
-      // 后台标签页新建 <video> 若处于 HAVE_NOTHING (readyState===0) 未启动加载，主动调用 load() 唤醒媒体管线
-      const mTarget = media || getMedia();
-      if (mTarget && mTarget.readyState === 0 && mTarget.networkState !== 2
-        && (mTarget.currentSrc || mTarget.getAttribute('src') || mTarget.querySelector('source'))
-        && Date.now() - lastLoadKick > 4000) {
-        lastLoadKick = Date.now();
-        try { mTarget.load(); } catch (e) { /* ignore */ }
-      }
+      // 注意：v1.9.0 在此对 readyState=0 的视频调用 media.load()。学习通视频走 MSE/HLS（blob: 地址），
+      // load() 会把播放器的 MediaSource 直接拆掉，造成视频区域永久黑屏卡住——这是本次卡死的主因，已删除。
 
       const muteAndForcePlay = () => {
         if (isPausedByOverlay()) return;
@@ -463,8 +483,8 @@
       };
 
       try {
-        // 若开启了默认静音，在调用 play() 前就预先静音，100% 绕过浏览器无手势跨章自动播放拦截
-        applyMutePref(media, p);
+        // 起播前统一按静音启动（包括最小化增强模式），100% 绕过跨章/重播无手势拦截，随后由 tryBoostUnmute 平滑切至 1% 音量
+        applyMutePref(media, p, true);
         if (fromStart) {
           try { if (p && typeof p.currentTime === 'function') p.currentTime(0); } catch (e) { /* ignore */ }
           try { if (media) media.currentTime = 0; } catch (e) { /* ignore */ }
@@ -497,6 +517,30 @@
       }
     }
 
+    // 最小化增强：视频已在静音播放时，尝试切到 1% 音量有声；若浏览器因此暂停则恢复静音并冷却 60 秒
+    function tryBoostUnmute(media, p) {
+      if (!boost || !media || media.paused || !media.muted) return;
+      if (Date.now() < boostCooldown || Date.now() - lastBoostTry < 900) return;
+      lastBoostTry = Date.now();
+      try { if (p && typeof p.volume === 'function') p.volume(0.01); } catch (e) { /* ignore */ }
+      try { media.volume = 0.01; } catch (e) { /* ignore */ }
+      try { if (p && typeof p.muted === 'function') p.muted(false); } catch (e) { /* ignore */ }
+      try {
+        media.muted = false;
+        media.defaultMuted = false;
+        media.removeAttribute('muted');
+        media.volume = 0.01;
+      } catch (e) { /* ignore */ }
+      setTimeout(() => {
+        if (media.paused && !media.ended && !isPausedByOverlay()) {
+          boostCooldown = Date.now() + 60000;
+          try { if (p && typeof p.muted === 'function') p.muted(true); } catch (e) { /* ignore */ }
+          try { media.muted = true; } catch (e) { /* ignore */ }
+          safePlay(media, false);
+        }
+      }, 700);
+    }
+
     // Video.js 异步初始化完成时立刻尝试自动开播
     window.addEventListener('__cxh_vjs_ready__', () => {
       if (autoReplay && jobDone !== true && (shouldPlay || jobDone === null) && !manualPause && !isPausedByOverlay()) {
@@ -519,6 +563,9 @@
       if (e.target && (e.target.tagName === 'VIDEO' || e.target.tagName === 'AUDIO')) {
         manualPause = false;
         endedSince = 0;
+        if (boost && Date.now() > boostCooldown) {
+          setTimeout(() => tryBoostUnmute(getMedia(), getVjsPlayer()), 260);
+        }
       }
     }, true);
     document.addEventListener('ended', (e) => {
@@ -596,13 +643,42 @@
       }
       if (!autoReplay || effectiveDone !== false || !effectiveShouldPlay) {
         endedSince = 0;
+        lastProgressAt = Date.now();
         return;
       }
       const media = getMedia();
       const p = getVjsPlayer();
-      if (!isPlayerReady(media, p)) return;
+      const trySelfHealReload = (reason) => {
+        try {
+          const cnt = parseInt(sessionStorage.getItem(reloadStorageKey) || '0', 10) || 0;
+          if (cnt >= 2) return;
+          sessionStorage.setItem(reloadStorageKey, String(cnt + 1));
+        } catch (e) { return; }
+        send(window.top, 'video-heal', { reason });
+        location.reload();
+      };
+      if (!isPlayerReady(media, p)) {
+        // 超过 35 秒播放器仍未挂载（如 /ananas/status 超时导致黑框），自动重载本视频 iframe 自愈（最多 2 次）
+        if (Date.now() - bootAt >= 35000 && !manualPause && !isPausedByOverlay()) {
+          trySelfHealReload('播放器初始化超时黑屏');
+        }
+        return;
+      }
       if (!media) {
         if (Date.now() - lastPlayTry >= 1800) safePlay(null, false);
+        return;
+      }
+      const curPos = Number(media.currentTime) || 0;
+      if (media.paused || media.ended || manualPause || Math.abs(curPos - lastProgressPos) >= 0.05) {
+        if (Math.abs(curPos - lastProgressPos) >= 0.05 && curPos > 0.5) {
+          try { sessionStorage.removeItem(reloadStorageKey); } catch (e) { /* ignore */ }
+        }
+        lastProgressPos = curPos;
+        lastProgressAt = Date.now();
+      } else if (Date.now() - lastProgressAt >= 45000 && !isPausedByOverlay()) {
+        // 处于播放态但进度条卡死超过 45 秒（CDN 断流或解码挂起），自动重载播放器自愈
+        lastProgressAt = Date.now();
+        trySelfHealReload('视频缓冲卡死超过45秒');
         return;
       }
       const atEnd = media.ended || (media.duration > 0 && media.currentTime >= media.duration - 0.8 && media.paused);
@@ -620,9 +696,11 @@
         endedSince = 0;
         applyMutePref(media, p);
         const isPaused = media.paused || (p && typeof p.paused === 'function' && p.paused());
-        // 刚跳进新章节（含后台标签页 readyState=0 场景）或验证码/答题结束后处于暂停，自动开播
+        // 刚跳进新章节或验证码/答题结束后处于暂停，自动开播
         if (isPaused && !manualPause && Date.now() - lastPlayTry >= 1800) {
           safePlay(media, false);
+        } else if (!isPaused) {
+          tryBoostUnmute(media, p);
         }
       }
     }, 1000);
@@ -696,9 +774,6 @@
             try { media.defaultMuted = true; media.muted = true; media.volume = 0; } catch (e) { /* ignore */ }
           }
           if (media.paused) {
-            if (media.readyState === 0 && media.networkState !== 2 && (media.currentSrc || media.getAttribute('src'))) {
-              try { media.load(); } catch (e) { /* ignore */ }
-            }
             try { if (pl && typeof pl.play === 'function') pl.play(); } catch (e) { /* ignore */ }
             try {
               const pr = media.play();
@@ -729,7 +804,8 @@
       const isBlockedNow = parentBlocked || !!cardsCap;
 
       const autoReplay = GM_getValue('autoReplay', true);
-      const muteVideo = GM_getValue('muteVideo', true);
+      const boost = isBoostOn();
+      const muteVideo = GM_getValue('muteVideo', true) && !boost;
       let assignedPlay = false; // 同一页若有多个未完音视频，按顺序逐个播放，防止同时抢播
       document.querySelectorAll('iframe').forEach(grantAutoplay);
       const jobs = [...document.querySelectorAll('.ans-job-icon')].map((icon) => {
@@ -756,7 +832,7 @@
         if (frame && frame.contentWindow && (type === '视频' || type === '音频')) {
           const shouldPlay = !done && !assignedPlay;
           if (shouldPlay) assignedPlay = true;
-          send(frame.contentWindow, 'job-state', { done, shouldPlay, autoReplay, muteVideo, blocked: isBlockedNow });
+          send(frame.contentWindow, 'job-state', { done, shouldPlay, autoReplay, muteVideo, boost, blocked: isBlockedNow });
           const childAlive = frame.__cxhAliveAt && (Date.now() - frame.__cxhAliveAt < 4500);
           if (!childAlive && Date.now() - loadedAt > 2200) {
             fallbackDriveFrame(frame, shouldPlay, autoReplay, muteVideo, isBlockedNow);
@@ -791,7 +867,7 @@
   // =====================================================================
   function mainPage() {
     const DEFAULTS = {
-      autoNext: true, autoReplay: true, muteVideo: true, bgKeepAlive: true, preventPause: true, skipQuiz: false, skipDone: true,
+      autoNext: true, autoReplay: true, muteVideo: true, minimizeBoost: false, bgKeepAlive: true, preventPause: true, skipQuiz: false, skipDone: true,
       todoFilter: 'todo', delay: 5, notify: true, sound: true,
       collapsed: false, hidden: false, dock: '', x: null, y: null, bx: null, by: null,
     };
@@ -1064,6 +1140,9 @@
         render(ctx.items, jobsInfo, ctx.tabs, ctx.tIdx);
       } else if (d[TAG] === 'replaying') {
         replayCount = d.count || (replayCount + 1);
+        render(ctx.items, jobsInfo, ctx.tabs, ctx.tIdx);
+      } else if (d[TAG] === 'video-heal') {
+        status = `🔄 ${d.reason || '播放器卡顿'}，正在自动刷新恢复…`;
         render(ctx.items, jobsInfo, ctx.tabs, ctx.tIdx);
       } else if (d[TAG] === 'toggle-hide') {
         toggleHidden();
@@ -1406,6 +1485,11 @@
         }
         return;
       }
+      // 最小化增强模式下提高保活音频音量（约 -48dB），确保浏览器判定页面“正在发声”；系统静音不影响该判定
+      const wantGain = cfg.minimizeBoost ? 0.004 : 0.00002;
+      if (keepAliveNodes) {
+        try { keepAliveNodes.gain.gain.value = wantGain; } catch (e) { /* ignore */ }
+      }
       if (keepAliveNodes && actx && actx.state === 'running') return;
       try {
         const ctxAudio = ensureAudioCtx();
@@ -1416,7 +1500,7 @@
           const gain = ctxAudio.createGain();
           osc.type = 'sine';
           osc.frequency.value = 1;
-          gain.gain.value = 0.00002;
+          gain.gain.value = wantGain;
           osc.connect(gain);
           gain.connect(ctxAudio.destination);
           osc.start();
@@ -1686,6 +1770,7 @@
           <label class="cxh-sw-row"><span>⏭️ 任务完成自动下一节</span><input type="checkbox" data-k="autoNext"><i class="cxh-sw"></i></label>
           <label class="cxh-sw-row"><span>🔄 自动开播 & 未绿重播</span><input type="checkbox" data-k="autoReplay"><i class="cxh-sw"></i></label>
           <label class="cxh-sw-row"><span>🔇 默认静音播放（防拦截）</span><input type="checkbox" data-k="muteVideo"><i class="cxh-sw"></i></label>
+          <label class="cxh-sw-row" title="视频以 1% 音量真实出声，浏览器会把页面当作正在播放音频，最小化到任务栏也不会暂停。开启后会覆盖默认静音，请自行关闭电脑声音。首次需在页面任意点一下。"><span>🔈 最小化增强（1% 音量防暂停）</span><input type="checkbox" data-k="minimizeBoost"><i class="cxh-sw"></i></label>
           <label class="cxh-sw-row" title="输出人耳不可闻微音频流 + Web Worker 心跳，防止浏览器冻结后台标签页或拦截下一课视频加载"><span>🌙 后台保活防休眠（防切走停播）</span><input type="checkbox" data-k="bgKeepAlive"><i class="cxh-sw"></i></label>
           <label class="cxh-sw-row"><span>🛡️ 阻止切屏 / 失焦暂停</span><input type="checkbox" data-k="preventPause"><i class="cxh-sw"></i></label>
           <label class="cxh-sw-row"><span>⚡ 跳过已完成 / 无任务节</span><input type="checkbox" data-k="skipDone"><i class="cxh-sw"></i></label>
@@ -1878,7 +1963,8 @@
           else if (inp.tagName === 'SELECT') save(k, inp.value);
           else setDelay(inp.value);
           if (k === 'autoNext' && inp.checked) stopped = false;
-          if (k === 'bgKeepAlive' || k === 'autoNext') syncKeepAlive();
+          if (k === 'bgKeepAlive' || k === 'autoNext' || k === 'minimizeBoost') syncKeepAlive();
+          if (k === 'minimizeBoost' && inp.checked) showToast('已开启最小化增强：视频以 1% 音量播放，请自行关闭电脑声音；如未生效请在页面内点一下');
           if (k === 'notify' && inp.checked) {
             try { if (window.Notification && Notification.permission === 'default') Notification.requestPermission(); } catch (e) { /* ignore */ }
           }
